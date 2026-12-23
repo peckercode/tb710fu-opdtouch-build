@@ -8,8 +8,18 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            cross: 'no'
+          - runner: macos-15
+            cross: 'no'
+          - runner: macos-15-intel
+            cross: 'yes'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
 
     steps:
       - name: Checkout UniXNU (pinned SHA)
@@ -23,34 +33,40 @@ jobs:
 
       - name: Toolchain report
         run: |
-          set -x
           sw_vers
           uname -m
+          echo "runner.arch=${{ runner.arch }}"
           xcode-select -p
-          xcodebuild -version
-          xcrun --find clang
+          xcodebuild -version 2>&1 | head -2
 
-      - name: Locate Iris sources
-        working-directory: unixnu
+      - name: Install cross-compile shim (Intel runner -> arm64)
+        if: matrix.cross == 'yes'
         run: |
-          set -x
-          ls -la tools/tb710fu-iris/
-          ls -la package/Tb710fuIris/ | head -30
-          ls -la scripts/tests/ | grep -iE "iris|vt_decode|display" || true
-          echo "--- firmware pin ---"
-          sed -n '/TB710FU_IRIS_SHA256/,/}/p' package/Tb710fuIris/Tb710fuIrisInputs.h
-          grep -E "TB710FU_IRIS_FILE_BYTES|TB710FU_IRIS_VFS_PATH" package/Tb710fuIris/Tb710fuIrisInputs.h
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/shim"
+          cat > "$RUNNER_TEMP/shim/xcrun" <<'SHIM'
+          #!/bin/bash
+          if [ "${1:-}" = "clang" ] || [ "${1:-}" = "clang++" ]; then
+            tool="$1"; shift
+            sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+            exec /usr/bin/xcrun "$tool" -arch arm64 -isysroot "$sdk" "$@"
+          fi
+          exec /usr/bin/xcrun "$@"
+          SHIM
+          chmod +x "$RUNNER_TEMP/shim/xcrun"
+          echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+          echo "shim installed"
 
       - name: Build Iris Player.app
         id: player
         continue-on-error: true
         run: |
           set -euxo pipefail
-          cd unixnu
           OUT="$RUNNER_TEMP/deliver"
           mkdir -p "$OUT"
-          bash tools/tb710fu-iris/build-player.sh "$RUNNER_TEMP/Iris Player.app"
-          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/Iris Player.app" "$OUT/IrisPlayer.app.zip"
+          bash unixnu/tools/tb710fu-iris/build-player.sh "$RUNNER_TEMP/IrisPlayer.app"
+          lipo -info "$RUNNER_TEMP/IrisPlayer.app/Contents/MacOS/IrisPlayer"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/IrisPlayer.app" "$OUT/IrisPlayer.app.zip"
           ls -la "$OUT"
 
       - name: Build VideoToolbox decode check
@@ -58,13 +74,12 @@ jobs:
         continue-on-error: true
         run: |
           set -euxo pipefail
-          cd unixnu
           OUT="$RUNNER_TEMP/deliver"
           mkdir -p "$OUT"
+          cd unixnu
           xcrun clang -fobjc-arc -fblocks -framework AVFoundation -framework Foundation \
             -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
-            scripts/tests/tb710fu_vt_decode_check.m -o "$RUNNER_TEMP/tb710fu-vt-check"
-          cp "$RUNNER_TEMP/tb710fu-vt-check" "$OUT/"
+            scripts/tests/tb710fu_vt_decode_check.m -o "$OUT/tb710fu-vt-check"
           file "$OUT/tb710fu-vt-check"
 
       - name: Build display / Iris activity sampler
@@ -72,52 +87,41 @@ jobs:
         continue-on-error: true
         run: |
           set -euxo pipefail
-          cd unixnu
           OUT="$RUNNER_TEMP/deliver"
           mkdir -p "$OUT"
+          cd unixnu
           xcrun clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -O2 -framework CoreVideo scripts/tests/tb710fu_display_iris_watch.c \
-            -o "$RUNNER_TEMP/tb710fu-display-watch"
-          cp "$RUNNER_TEMP/tb710fu-display-watch" "$OUT/"
+            -o "$OUT/tb710fu-display-watch"
           file "$OUT/tb710fu-display-watch"
 
-      - name: Build kernel-side Iris object probes (compile-only)
-        id: probes
+      - name: Build firmware parser probe (portable C)
+        id: fwprobe
         continue-on-error: true
         run: |
-          set -u
+          set -euxo pipefail
+          OUT="$RUNNER_TEMP/deliver"
+          mkdir -p "$OUT"
           cd unixnu
-          echo "=== 仅语法/编译探针：内核侧驱动需要完整 XNU 头环境，此处只记录可行性 ==="
-          ls package/Tb710fuIris/*.cpp package/Tb710fuIris/*.c | while read -r f; do
-            echo "--- $f ---"
-            xcrun clang -fsyntax-only -x c++ -std=c++17 -fobjc-arc \
-              -I package/Tb710fuIris -I package/Tb710fuIris/linux-iris \
-              "$f" 2>&1 | head -5
-          done || true
+          clang -std=c11 -O2 -Wall -Wextra -I package/Tb710fuAdsp -I package/Tb710fuIris \
+             scripts/tests/tb710fu_iris_firmware_check.c \
+             package/Tb710fuIris/Tb710fuIrisFirmware.c \
+             package/Tb710fuAdsp/QcomMdt.c -o "$OUT/tb710fu-iris-fwcheck"
+          file "$OUT/tb710fu-iris-fwcheck"
 
       - name: Summarize artifacts
         if: always()
         run: |
-          set -uxo pipefail
           OUT="$RUNNER_TEMP/deliver"
-          echo "===== deliver dir ====="
           ls -la "$OUT" || true
-          for f in "$OUT"/*; do
-            [ -e "$f" ] || continue
-            echo "--- $f ---"
-            shasum -a 256 "$f"
-          done
-          echo "===== step outcomes ====="
-          echo "player=${{ steps.player.outcome }}"
-          echo "vtcheck=${{ steps.vtcheck.outcome }}"
-          echo "watch=${{ steps.watch.outcome }}"
-          echo "probes=${{ steps.probes.outcome }}"
+          for f in "$OUT"/*; do [ -e "$f" ] || continue; shasum -a 256 "$f"; done
+          echo "player=${{ steps.player.outcome }} vtcheck=${{ steps.vtcheck.outcome }} watch=${{ steps.watch.outcome }} fwprobe=${{ steps.fwprobe.outcome }}"
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iris-video-tools-arm64
+          name: iris-tools-${{ matrix.runner }}
           path: ${{ runner.temp }}/deliver
           if-no-files-found: warn
           retention-days: 14
