@@ -103,7 +103,7 @@ jobs:
           OUT="$RUNNER_TEMP/deliver"
           mkdir -p "$OUT"
           cd unixnu
-          clang -std=c11 -O2 -Wall -Wextra -I package/Tb710fuAdsp -I package/Tb710fuIris \
+          xcrun clang -std=c11 -O2 -Wall -Wextra -I package/Tb710fuAdsp -I package/Tb710fuIris \
              scripts/tests/tb710fu_iris_firmware_check.c \
              package/Tb710fuIris/Tb710fuIrisFirmware.c \
              package/Tb710fuAdsp/QcomMdt.c -o "$OUT/tb710fu-iris-fwcheck"
