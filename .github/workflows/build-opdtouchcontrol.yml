@@ -30,36 +30,42 @@ jobs:
           sw_vers
           uname -m
           echo "--- Xcode images present ---"
-          ls -1 /Applications | grep -i xcode || true
-          echo "--- selected developer dir ---"
+          ls -1 /Applications | grep -i '^Xcode' || true
+          echo "--- default developer dir ---"
           xcode-select -p || true
           xcodebuild -version || true
 
-      - name: Point /Applications/Xcode.app at the image Xcode
+      - name: Pin an Xcode for the hardcoded /Applications/Xcode.app path
         run: |
           set -euxo pipefail
-          # build_and_install.sh 把 DEVELOPER_DIR / TOOLCHAIN 硬编码成
-          # /Applications/Xcode.app/... ，所以必须建这个符号链接
-          SRC=/Applications/Xcode_26.6.app
-          test -d "$SRC/Contents/Developer"
-          sudo ln -sfn "$SRC" /Applications/Xcode.app
+          # build_and_install.sh 第 13/16 行把 DEVELOPER_DIR / TOOLCHAIN 硬编码成
+          # /Applications/Xcode.app/... ，所以必须保证这个路径指向一个真 Xcode
+          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+            echo "Xcode.app already usable: $(readlink /Applications/Xcode.app || echo '<real dir>')"
+          else
+            SRC="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+            test -n "$SRC"
+            sudo ln -sfn "$SRC" /Applications/Xcode.app
+          fi
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
+          echo "=== toolchain probe ==="
+          TC="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
+          echo "TOOLCHAIN=$TC"
+          AIMP="$TC/usr/bin/appintentsmetadataprocessor"
+          echo "AIMP=$AIMP"
+          ls -l "$AIMP"
+          # 第 190 行无条件断言 Metadata.appintents/extract.actionsdata 存在，
+          # 没有这个工具整条流水线必挂 → 提前失败并给出清晰原因
+          test -x "$AIMP" || { echo "::error::appintentsmetadataprocessor not found at $AIMP"; exit 1; }
           xcrun --find swiftc
-
-          # build_and_install.sh 第 188 行无条件要求这个文件存在，
-          # 所以只装 Command Line Tools 跑不过，必须真 Xcode
-          AIMP="$SRC/Contents/Developer/usr/bin/appintentsmetadataprocessor"
-          test -x "$AIMP"
-          echo "appintentsmetadataprocessor OK: $AIMP"
+          xcrun --sdk macosx --show-sdk-path
 
       - name: Inspect build script before running
         run: |
           set -x
-          cd unixnu
-          ls -la tools/tb710fu-touch-suite/OPDTouchControl/ || true
-          echo "===== head of build_and_install.sh ====="
-          sed -n '1,60p' tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh || true
+          ls -la unixnu/tools/tb710fu-touch-suite/OPDTouchControl/ || true
+          sed -n '1,30p' unixnu/tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh || true
 
       - name: Build OPDTouchControl
         run: |
@@ -71,24 +77,32 @@ jobs:
       - name: Collect .app
         if: always()
         run: |
-          set -euxo pipefail
+          set -uo pipefail
           mkdir -p "$RUNNER_TEMP/deliver"
           echo "===== searching for OPDTouchControl.app ====="
-          for root in "$RUNNER_TEMP/out" "$HOME/Applications" /Applications unixnu; do
-            find "$root" -name 'OPDTouchControl.app' -print 2>/dev/null || true
-          done
-          find "$RUNNER_TEMP/out" "$HOME/Applications" /Applications unixnu \
-            -name 'OPDTouchControl.app' -print0 2>/dev/null \
-          | while IFS= read -r -d '' app; do
-              tag="$(echo "$app" | md5 -q | cut -c1-8)"
-              ditto -c -k --sequesterRsrc --keepParent \
-                "$app" "$RUNNER_TEMP/deliver/OPDTouchControl-$tag.zip"
-            done
+          found=0
+          while IFS= read -r -d '' app; do
+            found=1
+            echo "FOUND: $app"
+            tag="$(printf '%s' "$app" | md5 -q | cut -c1-8)"
+            ditto -c -k --sequesterRsrc --keepParent \
+              "$app" "$RUNNER_TEMP/deliver/OPDTouchControl-$tag.zip"
+            echo "--- bundle id ---"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" || true
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" || true
+            echo "--- codesign ---"
+            codesign -dv --verbose=2 "$app" 2>&1 | head -12 || true
+          done < <(find "$RUNNER_TEMP/out" "$HOME/Applications" unixnu \
+                     -maxdepth 10 -name 'OPDTouchControl.app' -print0 2>/dev/null)
+          if [ "$found" -eq 0 ]; then
+            echo "::warning::OPDTouchControl.app was not produced"
+          fi
           echo "===== deliver dir ====="
-          ls -la "$RUNNER_TEMP/deliver" || true
+          ls -la "$RUNNER_TEMP/deliver"
           for z in "$RUNNER_TEMP/deliver"/*.zip; do
             [ -e "$z" ] && shasum -a 256 "$z"
           done
+          exit 0
 
       - name: Upload artifact
         if: always()
