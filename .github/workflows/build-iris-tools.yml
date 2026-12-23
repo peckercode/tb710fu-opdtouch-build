@@ -1,0 +1,123 @@
+name: Build Iris video tools
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-iris-tools.yml'
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout UniXNU (pinned SHA)
+        uses: actions/checkout@v4
+        with:
+          repository: limingerf/UniXNU-tb710fu
+          ref: 4c507c15b5932aa0f6319bbe3704688d684a1dbd
+          path: unixnu
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Toolchain report
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          xcode-select -p
+          xcodebuild -version
+          xcrun --find clang
+
+      - name: Locate Iris sources
+        working-directory: unixnu
+        run: |
+          set -x
+          ls -la tools/tb710fu-iris/
+          ls -la package/Tb710fuIris/ | head -30
+          ls -la scripts/tests/ | grep -iE "iris|vt_decode|display" || true
+          echo "--- firmware pin ---"
+          sed -n '/TB710FU_IRIS_SHA256/,/}/p' package/Tb710fuIris/Tb710fuIrisInputs.h
+          grep -E "TB710FU_IRIS_FILE_BYTES|TB710FU_IRIS_VFS_PATH" package/Tb710fuIris/Tb710fuIrisInputs.h
+
+      - name: Build Iris Player.app
+        id: player
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          cd unixnu
+          OUT="$RUNNER_TEMP/deliver"
+          mkdir -p "$OUT"
+          bash tools/tb710fu-iris/build-player.sh "$RUNNER_TEMP/Iris Player.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/Iris Player.app" "$OUT/IrisPlayer.app.zip"
+          ls -la "$OUT"
+
+      - name: Build VideoToolbox decode check
+        id: vtcheck
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          cd unixnu
+          OUT="$RUNNER_TEMP/deliver"
+          mkdir -p "$OUT"
+          xcrun clang -fobjc-arc -fblocks -framework AVFoundation -framework Foundation \
+            -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+            scripts/tests/tb710fu_vt_decode_check.m -o "$RUNNER_TEMP/tb710fu-vt-check"
+          cp "$RUNNER_TEMP/tb710fu-vt-check" "$OUT/"
+          file "$OUT/tb710fu-vt-check"
+
+      - name: Build display / Iris activity sampler
+        id: watch
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          cd unixnu
+          OUT="$RUNNER_TEMP/deliver"
+          mkdir -p "$OUT"
+          xcrun clang -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+            -O2 -framework CoreVideo scripts/tests/tb710fu_display_iris_watch.c \
+            -o "$RUNNER_TEMP/tb710fu-display-watch"
+          cp "$RUNNER_TEMP/tb710fu-display-watch" "$OUT/"
+          file "$OUT/tb710fu-display-watch"
+
+      - name: Build kernel-side Iris object probes (compile-only)
+        id: probes
+        continue-on-error: true
+        run: |
+          set -u
+          cd unixnu
+          echo "=== 仅语法/编译探针：内核侧驱动需要完整 XNU 头环境，此处只记录可行性 ==="
+          ls package/Tb710fuIris/*.cpp package/Tb710fuIris/*.c | while read -r f; do
+            echo "--- $f ---"
+            xcrun clang -fsyntax-only -x c++ -std=c++17 -fobjc-arc \
+              -I package/Tb710fuIris -I package/Tb710fuIris/linux-iris \
+              "$f" 2>&1 | head -5
+          done || true
+
+      - name: Summarize artifacts
+        if: always()
+        run: |
+          set -uxo pipefail
+          OUT="$RUNNER_TEMP/deliver"
+          echo "===== deliver dir ====="
+          ls -la "$OUT" || true
+          for f in "$OUT"/*; do
+            [ -e "$f" ] || continue
+            echo "--- $f ---"
+            shasum -a 256 "$f"
+          done
+          echo "===== step outcomes ====="
+          echo "player=${{ steps.player.outcome }}"
+          echo "vtcheck=${{ steps.vtcheck.outcome }}"
+          echo "watch=${{ steps.watch.outcome }}"
+          echo "probes=${{ steps.probes.outcome }}"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iris-video-tools-arm64
+          path: ${{ runner.temp }}/deliver
+          if-no-files-found: warn
+          retention-days: 14
