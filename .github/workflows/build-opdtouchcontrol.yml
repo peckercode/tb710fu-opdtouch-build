@@ -1,0 +1,100 @@
+name: Build OPDTouchControl
+
+# 放在你自己账号下的一个 Public 仓库里即可，不需要 fork 上游、不需要改别人的代码。
+# 触发：Actions 页面点 Run workflow，或推一版这个文件自动跑。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-opdtouchcontrol.yml'
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout UniXNU (pinned SHA)
+        uses: actions/checkout@v4
+        with:
+          repository: limingerf/UniXNU-tb710fu
+          ref: 4c507c15b5932aa0f6319bbe3704688d684a1dbd
+          path: unixnu
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Environment report
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          echo "--- Xcode images present ---"
+          ls -1 /Applications | grep -i xcode || true
+          echo "--- selected developer dir ---"
+          xcode-select -p || true
+          xcodebuild -version || true
+
+      - name: Point /Applications/Xcode.app at the image Xcode
+        run: |
+          set -euxo pipefail
+          # build_and_install.sh 把 DEVELOPER_DIR / TOOLCHAIN 硬编码成
+          # /Applications/Xcode.app/... ，所以必须建这个符号链接
+          SRC=/Applications/Xcode_26.6.app
+          test -d "$SRC/Contents/Developer"
+          sudo ln -sfn "$SRC" /Applications/Xcode.app
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcrun --find swiftc
+
+          # build_and_install.sh 第 188 行无条件要求这个文件存在，
+          # 所以只装 Command Line Tools 跑不过，必须真 Xcode
+          AIMP="$SRC/Contents/Developer/usr/bin/appintentsmetadataprocessor"
+          test -x "$AIMP"
+          echo "appintentsmetadataprocessor OK: $AIMP"
+
+      - name: Inspect build script before running
+        run: |
+          set -x
+          cd unixnu
+          ls -la tools/tb710fu-touch-suite/OPDTouchControl/ || true
+          echo "===== head of build_and_install.sh ====="
+          sed -n '1,60p' tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh || true
+
+      - name: Build OPDTouchControl
+        run: |
+          set -euxo pipefail
+          cd unixnu
+          mkdir -p "$RUNNER_TEMP/out"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$RUNNER_TEMP/out"
+
+      - name: Collect .app
+        if: always()
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/deliver"
+          echo "===== searching for OPDTouchControl.app ====="
+          for root in "$RUNNER_TEMP/out" "$HOME/Applications" /Applications unixnu; do
+            find "$root" -name 'OPDTouchControl.app' -print 2>/dev/null || true
+          done
+          find "$RUNNER_TEMP/out" "$HOME/Applications" /Applications unixnu \
+            -name 'OPDTouchControl.app' -print0 2>/dev/null \
+          | while IFS= read -r -d '' app; do
+              tag="$(echo "$app" | md5 -q | cut -c1-8)"
+              ditto -c -k --sequesterRsrc --keepParent \
+                "$app" "$RUNNER_TEMP/deliver/OPDTouchControl-$tag.zip"
+            done
+          echo "===== deliver dir ====="
+          ls -la "$RUNNER_TEMP/deliver" || true
+          for z in "$RUNNER_TEMP/deliver"/*.zip; do
+            [ -e "$z" ] && shasum -a 256 "$z"
+          done
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPDTouchControl-arm64
+          path: ${{ runner.temp }}/deliver
+          if-no-files-found: warn
+          retention-days: 14
